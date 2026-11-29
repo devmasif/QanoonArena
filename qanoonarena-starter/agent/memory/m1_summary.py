@@ -6,7 +6,9 @@ next turn sees that summary instead of the raw turns.
 The memory has two parts:
 
 1. summary  - a short bullet summary of what the USER has told us, rewritten after every
-              message by the same backbone model (see SUMMARY_PROMPT). Corrections replace
+              message by the same backbone model (see SUMMARY_PROMPT), always with any LoRA
+              adapter switched OFF: the summariser is the base model in all four versions,
+              so A0 and A1 runs differ only in the answering model. Corrections replace
               the old fact. If the model's output is unusable (empty, too long, JSON, or it
               drops a date/number/section from the new message) we fall back to a
               deterministic extractive update, so the summary never silently loses facts.
@@ -27,6 +29,7 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import nullcontext
 
 from harness.common import Corpus
 
@@ -56,6 +59,11 @@ _DATE = re.compile(
 _SECTION_NUM = re.compile(r"\b(?:sections?|sec\.?|s\.)\s*(\d+[a-z]?(?:\s*(?:,|and|&|/)\s*\d+[a-z]?)*)", re.I)
 _DOC_ID = re.compile(r"\b(PPC|CPC|CA|LA|SRA|TPA|AA)-(\d+[A-Z]?)\b|\b(SHC-\d+)\b")
 _NEGATED_SEC = re.compile(r"\b(?:not|instead of|rather than)\s+(?:sections?|sec\.?|s\.)?\s*(\d+[a-z]?)", re.I)
+# Words that mark a criminal matter: a bare "section 420" in such a message is a PPC section.
+_CRIMINAL = re.compile(
+    r"\b(fir|f\.i\.r|police|thana|offen[cs]es?|crimes?|criminal|arrest\w*|accused|bail|challan|"
+    r"punish\w*|imprison\w*|cheat\w*|theft|thief|stole\w*|steal\w*|murder\w*|robb\w*|fraud\w*)\b", re.I)
+_STATUTE_ACTS = ("PPC", "CPC", "CA", "LA", "SRA", "TPA", "AA")
 
 # Act names as users write them -> corpus short code. "Code of Criminal Procedure"/"CrPC"
 # is NOT in the corpus and must not be mapped to the Code of Civil Procedure.
@@ -157,11 +165,15 @@ class SummaryMemory(Memory):
     def write(self, session_id, turn, user_msg, answer, state):
         written: list[dict] = []
         is_correction = bool(_CORRECTION.search(user_msg))
+        # sections the user takes back in this message ("I meant 380, not 379")
+        negated = {n.upper() for n in _NEGATED_SEC.findall(user_msg)} if is_correction else set()
 
         # 1) pinned legal references named by the user (code, not LLM)
-        for r in self._remove_negated_refs(session_id, user_msg) if is_correction else []:
-            written.append({"kind": "ref_removed", "turn": turn, **r})
+        for r in self._remove_negated_refs(session_id, negated):
+            written.append({**r, "kind": "ref_removed", "turn": turn, "stored_turn": r.get("turn")})
         for r in self._extract_user_refs(session_id, user_msg):
+            if r["section"].upper() in negated:
+                continue  # "not section 379" names 379 only to reject it
             refs = self.user_refs.setdefault(session_id, [])
             refs[:] = [x for x in refs if x["key"] != r["key"]] + [{**r, "turn": turn}]
             del refs[:-MAX_USER_REFS]
@@ -176,6 +188,12 @@ class SummaryMemory(Memory):
                     continue
                 doc = corpus.get(cid)
                 if doc is None:
+                    continue
+                if str(doc.meta.get("section", "")).upper() in negated:
+                    # the answer to a correction may still cite the old section (it was
+                    # retrieved); do not pin back what the user just took back
+                    written.append({"kind": "ref_skipped", "source": "assistant", "turn": turn,
+                                    "doc_id": cid, "reason": "negated by the user in this message"})
                     continue
                 r = {"key": cid, "doc_id": cid, "act": cid.split("-")[0], "section": str(doc.meta.get("section", ""))}
                 brefs = self.bot_refs.setdefault(session_id, [])
@@ -203,9 +221,11 @@ class SummaryMemory(Memory):
             {"role": "system", "content": SUMMARY_PROMPT.format(max_words=self.max_words)},
             {"role": "user", "content": f"CASE NOTES:\n{notes}\n\nNEW USER MESSAGE (turn {turn}):\n{user_msg}"},
         ]
-        info = {"mode": "llm", "fallback": False}
+        ctx, summariser = self._adapter_off()
+        info = {"mode": "llm", "fallback": False, "summariser": summariser}
         try:
-            raw, tin, tout = self.backend.generate(messages, self.seed)
+            with ctx:
+                raw, tin, tout = self.backend.generate(messages, self.seed)
         except Exception as e:  # memory must never crash a run
             info["error"] = str(e)[:200]
             return None, info
@@ -220,6 +240,17 @@ class SummaryMemory(Memory):
             lines.append(f"- Turn {turn} details: {self._shorten(user_msg, 40)}")
             info["patched_missing"] = sorted(missing)
         return self._cap(lines), info
+
+    def _adapter_off(self):
+        """Context that switches a PEFT (LoRA) adapter off for the summary call.
+
+        The A1 adapter is trained only to reply with the JSON answer format, so as a
+        summariser it tends to answer instead of summarising. With the adapter off, every
+        version (A0 and A1) uses the same base-model summariser."""
+        model = getattr(self.backend, "model", None)
+        if model is not None and getattr(model, "peft_config", None) and hasattr(model, "disable_adapter"):
+            return model.disable_adapter(), "base model (adapter off)"
+        return nullcontext(), "base model"
 
     def _clean_llm_output(self, raw: str) -> list[str] | None:
         text = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.S).strip()
@@ -292,9 +323,12 @@ class SummaryMemory(Memory):
             self.last_act[session_id] = max(acts)[1]
         # "section 17 of the PPC", "s. 420 PPC", "sections 378 and 379"
         for m in _SECTION_NUM.finditer(msg):
-            act = self._nearest_act(acts, m.start(), m.end()) or self.last_act.get(session_id)
+            named = self._nearest_act(acts, m.start(), m.end())
+            act = named or self.last_act.get(session_id)
             for num in re.findall(r"\d+[a-z]?", m.group(1), re.I):
-                self._add_ref(out, act, num)
+                # an Act named in THIS message is taken as written; an Act carried over
+                # from an earlier message is only a guess and may be corrected
+                self._add_ref(out, act if named or not act else self._carried_act(act, num, msg), num)
         # "302 PPC" / "PPC 302" without the word "section"
         for code, pat in ACT_PATTERNS:
             for m in re.finditer(rf"(\d+[a-z]?)\s*(?:of\s+(?:the\s+)?)?(?:{pat})|(?:{pat})[\s\-]*(\d+[a-z]?)\b", msg, re.I):
@@ -303,6 +337,20 @@ class SummaryMemory(Memory):
                     continue  # "Penal Code, 1860" is a year, not a section
                 self._add_ref(out, code, num)
         return list(out.values())
+
+    @staticmethod
+    def _carried_act(act: str, num: str, msg: str) -> str:
+        """A bare 'section N' whose Act comes from an earlier message. If that Act has no
+        section N, use the PPC when the message is about a crime ('FIR under section 420'),
+        else the only Act in the corpus that has section N. Otherwise keep the guess, which
+        stays unresolved. The CrPC is never re-mapped: it is not in our documents."""
+        corpus, num = _corpus(), num.upper()
+        if act == "CRPC" or corpus.exists(f"{act}-{num}"):
+            return act
+        if _CRIMINAL.search(msg) and corpus.exists(f"PPC-{num}"):
+            return "PPC"
+        having = [a for a in _STATUTE_ACTS if corpus.exists(f"{a}-{num}")]
+        return having[0] if len(having) == 1 else act
 
     @staticmethod
     def _nearest_act(acts, start, end):
@@ -326,10 +374,11 @@ class SummaryMemory(Memory):
         key = f"{act or '?'}-{num}"
         out.setdefault(key, {"key": key, "doc_id": "", "act": act or "?", "section": num})
 
-    def _remove_negated_refs(self, session_id: str, msg: str) -> list[dict]:
+    def _remove_negated_refs(self, session_id: str, gone: set[str]) -> list[dict]:
         """'I meant section 380, not 379' -> forget the pinned section 379."""
-        gone = {n.upper() for n in _NEGATED_SEC.findall(msg)}
         removed = []
+        if not gone:
+            return removed
         for store in (self.user_refs.get(session_id, []), self.bot_refs.get(session_id, [])):
             keep = [r for r in store if r["section"].upper() not in gone]
             removed += [r for r in store if r["section"].upper() in gone]
