@@ -32,5 +32,12 @@ These follow the rules, but they affect how our numbers should be read.
    every `memory_read` and `memory_write` span. The evaluator would give these runs the same file names as
    our main M1 runs, so the ablation results are kept apart from `results/` (**TODO**: folder name), and the
    four main versions in `results/` are never overwritten.
-4. **No mock results are submitted.** Mock-backend runs were used only locally, to check the pipeline, and
+4. **transformers is limited to version 4 (environment only, no code change).** `requirements.txt` asks
+   for `transformers>=4.51` with no upper limit, so Colab installed transformers 5.24.1. In transformers 5,
+   `apply_chat_template(..., return_tensors="pt")` returns a dictionary (`return_dict=True` by default)
+   instead of the token tensor, and `harness/backends.py` (`HFBackend.generate`) fails on the first turn.
+   We changed only `requirements.txt` to `transformers>=4.51,<5`, and our run notebook installs exactly
+   `transformers==4.57.6` and `peft==0.22.0`. `harness/` is untouched, and the model, prompt and decoding
+   are the same. Every submitted `hf` run uses these versions, and each run's log records them.
+5. **No mock results are submitted.** Mock-backend runs were used only locally, to check the pipeline, and
    were deleted. Every file in `results/` comes from `--backend hf`.
