@@ -1,0 +1,11 @@
+session_id,decision,reason
+G11-T1-01,fix,"Section 149 applies only if the group is an unlawful assembly and the offence was linked to its common goal. The question does not say there were five or more people, so the answer should be conditional."
+G11-T1-02,accept,"Section 99 says an error that does not affect the case's merits or the court's authority is not enough to reverse or send it back. The quote matches this rule."
+G11-T2-01,accept,"The judgment says the 1979 property claim was filed in 2015 and was too late under the Limitation Act. It dismissed the revision, so the answer and quote fit."
+G11-T2-02,fix,"The quote only says the FIR was about three days late. Add quotes for the lack of an explanation, the court's view that there was consultation, and the final acquittal."
+G11-T3-01,accept,"The earlier turns show the work was not meant to be free and the client is using it. Section 70 fits, and the question needs those earlier facts."
+G11-T3-02,accept,"The earlier turns say the laptop was for the roommate's use only and he gave it to his cousin. Section 153 fits that breach, so this tests memory."
+G11-T4-01,accept,"Turn 1 names section 60A, and the last turn asks about its amendment. The TPA note says Act XX of 1929, sections 20–23."
+G11-T4-02,accept,"Turn 1 names CPC section 35. Its corpus note says it was changed by Act XVII of 2017, section 2."
+G11-T5-01,accept,"Tax law is not in the provided documents, so the chatbot should say it is not sure."
+G11-T5-02,accept,"The corpus does not show a later Supreme Court appeal, so it cannot confirm whether the decision was overturned. The chatbot should say it is not sure."
